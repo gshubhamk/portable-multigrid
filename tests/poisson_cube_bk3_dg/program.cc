@@ -34,6 +34,12 @@
 //                                   FE_Q levels launch all colors and fence once,
 //                                   since overlap costs more than it hides; if no
 //                                   FE_Q level reaches it, nothing is colored)
+//   v          cycle (optional):    multigrid cycle, v (V-cycle, default), mx, mj,
+//                                   ms or ma (additive Multadd variants, see
+//                                   mg_cycle below)
+//   1          transfer degree (optional): degree k of the Chebyshev polynomial
+//                                   T_l in the smoothed transfer of mj and ms,
+//                                   k = 1 is damped Jacobi (see transfer_degree)
 
 #include <deal.II/base/conditional_ostream.h>
 #include <deal.II/base/convergence_table.h>
@@ -131,6 +137,24 @@ namespace multigrid
   // Can be overwritten by the ninth command line argument.
   types::global_dof_index overlap_min_dofs_per_rank = 1000000;
 
+  // Multigrid cycle used as the CG preconditioner, the tenth command line
+  // argument (see MultigridSolver::set_multadd()):
+  //   v   V-cycle
+  //   mx  Multadd with T_l = S_l and M_l = 2 S_l - S_l A_l S_l: the V-cycle in
+  //       additive form, same iteration counts as v (check)
+  //   mj  Multadd with damped Jacobi T_l (omega = 4/(3 lambda_max)) and
+  //       M_l = 2 S_l - S_l A_l S_l
+  //   ms  Multadd with damped Jacobi T_l and M_l = S_l
+  //   ma  additive multigrid without smoothed transfer (T_l = 0), M_l = S_l
+  std::string mg_cycle = "v";
+
+  // Degree k of the Chebyshev polynomial T_l in the smoothed transfer of mj and
+  // ms, the eleventh command line argument. k = 1 uses the smoothing range 4,
+  // i.e. damped Jacobi with omega = 4/(3 lambda_max); k > 1 uses the smoothing
+  // range 15 of the smoother S_l, so k = n_pre_smooth gives T_l = S_l (mj then
+  // reproduces mx, check).
+  unsigned int transfer_degree = 1;
+
 
   template <int dim, int fe_degree>
   class LaplaceProblem
@@ -215,6 +239,10 @@ namespace multigrid
     MGLevelObject<std::unique_ptr<Portable::MGTransferBase<dim, vcycle_number>>> mg_transfers;
 
     MGLevelObject<SmootherType> mg_smoothers;
+
+    // Damped Jacobi (degree-1 Chebyshev) for the smoothed transfer of the
+    // Multadd cycles mj and ms
+    MGLevelObject<SmootherType> transfer_smoothers;
 
     AffineConstraints<full_number> fine_level_constraints;
 
@@ -644,6 +672,28 @@ namespace multigrid
         mg_smoothers[level].initialize(*level_matrices[level], smoother_data);
       }
 
+    if (mg_cycle == "mj" || mg_cycle == "ms")
+      {
+        // Chebyshev polynomial of degree transfer_degree. A degree-1
+        // Chebyshev iteration applies D^{-1} / theta with
+        // theta = (lambda_max + lambda_max / smoothing_range) / 2, so the
+        // smoothing range 4 gives the damped Jacobi weight
+        // omega = 4 / (3 lambda_max) (lambda_max including the safety factor
+        // of the eigenvalue estimate). Higher degrees use the range 15 of S_l.
+        transfer_smoothers.resize(level_matrices.min_level(), level_matrices.max_level());
+        for (unsigned int level = level_matrices.min_level() + 1;
+             level <= level_matrices.max_level();
+             ++level)
+          {
+            typename SmootherType::AdditionalData smoother_data;
+            smoother_data.smoothing_range     = transfer_degree == 1 ? 4. : 15.;
+            smoother_data.degree              = transfer_degree;
+            smoother_data.eig_cg_n_iterations = 10;
+            smoother_data.preconditioner      = level_matrices[level]->get_matrix_diagonal_inverse();
+            transfer_smoothers[level].initialize(*level_matrices[level], smoother_data);
+          }
+      }
+
     Kokkos::fence();
     setup_time += time.wall_time();
 
@@ -710,6 +760,15 @@ namespace multigrid
           system_rhs_device,
           n_pre_smooth,
           n_post_smooth);
+
+    if (mg_cycle == "mx")
+      solver->set_multadd(&mg_smoothers, true);
+    else if (mg_cycle == "mj")
+      solver->set_multadd(&transfer_smoothers, true);
+    else if (mg_cycle == "ms")
+      solver->set_multadd(&transfer_smoothers, false);
+    else if (mg_cycle == "ma")
+      solver->set_multadd(nullptr, false);
 
     Timer time;
 
@@ -1125,7 +1184,9 @@ main(int argc, char *argv[])
             std::cout << "Expected at least one argument." << std::endl
                       << "Usage:" << std::endl
                       << "./program degree minsize maxsize n_pre_smooth n_post_smooth doubling "
-                      << "coarse_granularity overlap overlap_min_dofs_per_rank" << std::endl
+                      << "coarse_granularity overlap overlap_min_dofs_per_rank [cycle] "
+                      << "[transfer_degree]"
+                      << std::endl
                       << "The parameters degree to n_post_smooth are integers, "
                       << "doubling selects between a square mesh or a doubling mesh, "
                       << "coarse_granularity is the minimal number of cells per rank "
@@ -1153,8 +1214,16 @@ main(int argc, char *argv[])
         use_overlap = std::atoi(argv[8]) == 1;
       if (argc > 9)
         overlap_min_dofs_per_rank = std::atoll(argv[9]);
+      if (argc > 10)
+        mg_cycle = argv[10];
+      if (argc > 11)
+        transfer_degree = std::atoi(argv[11]);
 
       AssertThrow(coarse_granularity > 0, ExcMessage("coarse_granularity must be positive."));
+      AssertThrow(mg_cycle == "v" || mg_cycle == "mx" || mg_cycle == "mj" || mg_cycle == "ms" ||
+                    mg_cycle == "ma",
+                  ExcMessage("cycle must be one of v, mx, mj, ms, ma."));
+      AssertThrow(transfer_degree > 0, ExcMessage("transfer_degree must be positive."));
 
       if (Utilities::MPI::this_mpi_process(MPI_COMM_WORLD) == 0)
         std::cout << "Settings of parameters: " << std::endl
@@ -1169,6 +1238,8 @@ main(int argc, char *argv[])
                   << "Coarse level granularity:       " << coarse_granularity << std::endl
                   << "Overlap comm./comp.:            " << use_overlap << std::endl
                   << "Overlap min DoFs per rank:      " << overlap_min_dofs_per_rank << std::endl
+                  << "Multigrid cycle:                " << mg_cycle << std::endl
+                  << "Transfer smoother degree:       " << transfer_degree << std::endl
                   << std::endl;
 
       LaplaceRunTime<dimension, minimal_degree, maximal_degree> run(
